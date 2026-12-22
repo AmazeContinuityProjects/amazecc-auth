@@ -3,6 +3,7 @@ import { admin as adminPlugin, jwt } from "better-auth/plugins";
 import { adminAc, defaultRoles, userAc } from "better-auth/plugins/admin/access";
 import { oauthProvider, oauthDeviceAuthorization } from "@better-auth/oauth-provider";
 import type { AuthEnv } from "./env";
+import { tokenVerify } from "./plugins/token-verify";
 import { vtopLink } from "./plugins/vtop-link";
 
 export function createAuth(env: AuthEnv, databaseOverride?: unknown) {
@@ -62,6 +63,9 @@ export function createAuth(env: AuthEnv, databaseOverride?: unknown) {
       // 429s - disable here (vitest sets NODE_ENV=test), never in production.
       enabled: process.env.NODE_ENV !== "test",
       storage: "database",
+      // Called by our own API servers, so every student shares a few IPs. Needs a
+      // live token plus its signed proof, so there is nothing to brute-force.
+      customRules: { "/token/verify": false },
     },
 
     advanced: {
@@ -124,6 +128,7 @@ export function createAuth(env: AuthEnv, databaseOverride?: unknown) {
         },
       }),
       vtopLink(env),
+      tokenVerify(),
     ],
   });
 }
