@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, vi } from "vitest";
 import BetterSqlite3 from "better-sqlite3";
 import { getMigrations } from "better-auth/db/migration";
 import { createAuth } from "../src/auth";
+import app from "../src/index";
 import type { AuthEnv } from "../src/env";
 
 const baseEnv: AuthEnv = {
@@ -28,6 +29,23 @@ describe("Amaze ID auth", () => {
     auth = createAuth(baseEnv, sqlite);
     const { runMigrations } = await getMigrations(auth.options);
     await runMigrations();
+  });
+
+  it("allows DPoP on cross-origin auth preflight requests", async () => {
+    const response = await app.fetch(
+      new Request("https://auth.example/api/auth/oauth2/token", {
+        method: "OPTIONS",
+        headers: {
+          origin: "https://amazecc.com",
+          "access-control-request-method": "POST",
+          "access-control-request-headers": "content-type,dpop",
+        },
+      }),
+      baseEnv,
+    );
+
+    expect(response.status).toBe(204);
+    expect(response.headers.get("access-control-allow-headers")?.toLowerCase().split(/,\s*/)).toContain("dpop");
   });
 
   it("serves OIDC discovery metadata at the issuer root", async () => {
@@ -164,6 +182,95 @@ describe("Amaze ID auth", () => {
       })
     );
     expect(replay.status).toBeGreaterThanOrEqual(400);
+  });
+
+  it("runs the public PKCE authorization-code flow through token and userinfo", async () => {
+    const email = "oidc-public-client@vit.ac.in";
+    const password = "oidc-public-client-password";
+    const redirectUri = "http://localhost:9999/callback";
+    const verifier = "pkce-verifier-abcdefghijklmnopqrstuvwxyz-0123456789";
+
+    const signUp = await auth.handler(
+      new Request("http://localhost:8787/api/auth/sign-up/email", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password, name: "OIDC Public Client" }),
+      })
+    );
+    expect(signUp.status).toBe(200);
+    sqlite.prepare("UPDATE user SET role = 'admin' WHERE email = ?").run(email);
+
+    const signIn = await auth.handler(
+      new Request("http://localhost:8787/api/auth/sign-in/email", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      })
+    );
+    const cookie = cookieFrom(signIn);
+
+    const client = await auth.api.adminCreateOAuthClient({
+      body: {
+        client_name: "OIDC Public Flow Test",
+        redirect_uris: [redirectUri],
+        skip_consent: true,
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        scopes: ["openid", "profile", "email", "offline_access"],
+      } as never,
+      headers: { cookie, origin: "http://localhost:8787" } as never,
+    }) as { client_id: string };
+
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    const challenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    const authorizeUrl = new URL("http://localhost:8787/api/auth/oauth2/authorize");
+    authorizeUrl.search = new URLSearchParams({
+      client_id: client.client_id,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: "openid profile email",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "pkce-state",
+    }).toString();
+
+    const authorize = await auth.handler(new Request(authorizeUrl, { headers: { cookie } }));
+    expect(authorize.status).toBe(302);
+    const callback = new URL(authorize.headers.get("location")!);
+    expect(callback.origin + callback.pathname).toBe(redirectUri);
+    expect(callback.searchParams.get("state")).toBe("pkce-state");
+    const code = callback.searchParams.get("code");
+    expect(code).toBeTruthy();
+
+    const token = await auth.handler(
+      new Request("http://localhost:8787/api/auth/oauth2/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: code!,
+          redirect_uri: redirectUri,
+          client_id: client.client_id,
+          code_verifier: verifier,
+        }).toString(),
+      })
+    );
+    expect(token.status).toBe(200);
+    const tokens = (await token.json()) as { access_token: string; token_type: string };
+    expect(tokens.access_token).toBeTruthy();
+    expect(tokens.token_type).toBe("Bearer");
+
+    const userinfo = await auth.handler(
+      new Request("http://localhost:8787/api/auth/oauth2/userinfo", {
+        headers: { authorization: `Bearer ${tokens.access_token}` },
+      })
+    );
+    expect(userinfo.status).toBe(200);
+    expect((await userinfo.json() as { email: string }).email).toBe(email);
   });
 
   it("signs up, signs in, and reads the session", async () => {
